@@ -15,6 +15,7 @@
 package kernel
 
 import (
+	goContext "context"
 	"errors"
 	"fmt"
 	"io"
@@ -75,6 +76,17 @@ func (opts *FSSaveOpts) Close() error {
 	return err
 }
 
+// Abort marks all unclosed writers in opts as failed so Close skips flushing
+// and finalization.
+func (opts *FSSaveOpts) Abort(err error) {
+	if opts == nil {
+		return
+	}
+	for i := range opts.Bundles {
+		opts.Bundles[i].Abort(err)
+	}
+}
+
 // Close closes all files in bundle and sets their references to nil.
 func (bundle *FSSaveBundle) Close() error {
 	var err error
@@ -97,6 +109,24 @@ func (bundle *FSSaveBundle) Close() error {
 	return err
 }
 
+// Abort marks all unclosed writers in bundle as failed so Close skips flushing
+// and finalization.
+func (bundle *FSSaveBundle) Abort(err error) {
+	abortWriter(bundle.ManifestFile, err)
+	abortWriter(bundle.MultiTarFile, err)
+	abortWriter(bundle.PagesMetadataFile, err)
+}
+
+type abortableWriter interface {
+	Abort(error)
+}
+
+func abortWriter(w io.Writer, err error) {
+	if aw, ok := w.(abortableWriter); ok {
+		aw.Abort(err)
+	}
+}
+
 // FSSave collects a filesystem checkpoint as specified by the fscheckpoint
 // package. FSSave takes ownership of resources in opts.
 //
@@ -110,18 +140,27 @@ func (k *Kernel) FSSave(ctx context.Context, opts *FSSaveOpts) (err error) {
 	}
 	defer func() {
 		if err != nil {
+			opts.Abort(err)
 			_ = opts.Close()
 		}
 		k.SignalAllFSSaveWaiters(err)
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	k.Pause()
+	k.ReceiveTaskStates()
+	k.ArmSeccompRestartSyscallBypasses()
 	defer k.Unpause()
 	if opts.ExitAfterSaving {
 		defer k.Kill(linux.WaitStatusExit(0)) // consistent with sentry/state.SaveOpts.Save
 	}
 	return k.quiescePausedAnd(ctx, func() error {
 		for i := range opts.Bundles {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := k.fsSaveLocked(ctx, &opts.Bundles[i], opts.RunscVersion, nil /* mfsToSave */, nil /* matchCtx */); err != nil {
 				return fmt.Errorf("bundle %d: %w", i, err)
 			}
@@ -167,7 +206,12 @@ func (k *Kernel) newFSCheckpointMatchContext(ctx context.Context, paths []checkp
 // fsSaveLocked collects a filesystem checkpoint of bundle.
 //
 // Preconditions: The kernel must be paused and quiesced.
-func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVersion string, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, matchCtx *fsCheckpointMatchContext) error {
+func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVersion string, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, matchCtx *fsCheckpointMatchContext) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			bundle.Abort(retErr)
+		}
+	}()
 	if matchCtx == nil {
 		matchCtx = k.newFSCheckpointMatchContext(ctx, bundle.Paths)
 	}
@@ -195,10 +239,16 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 		return fmt.Errorf("failed to start async page saving: %w", err)
 	}
 	asyncPageSaveCleanup := cleanup.Make(func() {
-		apfs.MemoryFilesDone()
+		apfs.Abort(retErr)
 		asyncPageSaveWg.Wait()
 	})
 	defer asyncPageSaveCleanup.Clean()
+	if ctx.Done() != nil {
+		stopAbort := goContext.AfterFunc(ctx, func() {
+			apfs.Abort(ctx.Err())
+		})
+		defer stopAbort()
+	}
 	mfOpts := pgalloc.SaveOpts{
 		PagesFile: apfs,
 	}
@@ -228,6 +278,9 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 	// created after restore; in particular, this will be the case when the
 	// same Kubernetes Pod spec is reused after restore.
 	for _, fs := range fss {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if log.IsLogging(log.Debug) {
 			log.Debugf("fsSaveLocked: checking fs %T", fs.Impl())
 		}
@@ -291,6 +344,9 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 		if err := tmpfs.FSCheckpointWrite(ctx, fs, multiTarWriter); err != nil {
 			return fmt.Errorf("failed to write tmpfs with resourceID %s to multi-tar file: %w", resourceID, err)
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		manifest.Tmpfs = append(manifest.Tmpfs, &fspb.Tmpfs{
 			ResourceId: toProtoResourceID(resourceID),
 			TarStart:   prevTarOffset,
@@ -306,7 +362,6 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 			log.Warningf("Filesystem checkpoint target path %v did not match any filesystem", p)
 		}
 	}
-	apfs.MemoryFilesDone()
 
 	// Verify that all private MemoryFiles excluded from the Sentry checkpoint
 	// were actually saved in this filesystem checkpoint.
@@ -318,6 +373,10 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	apfs.MemoryFilesDone()
 
 	// Serialize manifest.
 	manifestBytes, err := proto.Marshal(manifest)
@@ -329,15 +388,24 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 	}
 	// Close other writers while MemoryFile saving is in progress to
 	// overlap their latencies.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err = bundle.ManifestFile.Close()
 	bundle.ManifestFile = nil
 	if err != nil {
 		return fmt.Errorf("failed to close manifest file: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err = bundle.MultiTarFile.Close()
 	bundle.MultiTarFile = nil
 	if err != nil {
 		return fmt.Errorf("failed to close multi-tar file: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	err = bundle.PagesMetadataFile.Close()
 	bundle.PagesMetadataFile = nil
@@ -345,7 +413,8 @@ func (k *Kernel) fsSaveLocked(ctx context.Context, bundle *FSSaveBundle, runscVe
 		return fmt.Errorf("failed to close pages metadata file: %w", err)
 	}
 	// Finally wait for MemoryFile saving to complete.
-	asyncPageSaveCleanup.Release()()
+	asyncPageSaveCleanup.Release()
+	asyncPageSaveWg.Wait()
 	if asyncPageSaveErr != nil {
 		return fmt.Errorf("failed to save MemoryFile pages: %w", asyncPageSaveErr)
 	}

@@ -16,6 +16,8 @@ package stateio
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -70,5 +72,68 @@ func TestBufWriter(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+type trackingAsyncWriter struct {
+	AsyncWriter
+	finalizeCalled bool
+	closeCalled    bool
+}
+
+func (w *trackingAsyncWriter) Finalize() error {
+	w.finalizeCalled = true
+	return w.AsyncWriter.Finalize()
+}
+
+func (w *trackingAsyncWriter) Close() error {
+	w.closeCalled = true
+	return w.AsyncWriter.Close()
+}
+
+func TestBufWriterAbortSkipsFinalize(t *testing.T) {
+	firstErr := errors.New("aborted")
+	secondErr := errors.New("second")
+	for _, tc := range []struct {
+		name       string
+		writeBytes int
+		abortErr   error
+		wantErr    error
+	}{
+		{name: "partial_buffer", writeBytes: 7, abortErr: firstErr, wantErr: firstErr},
+		{name: "empty_buffer", writeBytes: 0, abortErr: firstErr, wantErr: firstErr},
+		{name: "inflight_chunks", writeBytes: 10000, abortErr: firstErr, wantErr: firstErr},
+		{name: "nil_error_defaults_canceled", writeBytes: 7, abortErr: nil, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			aw := &trackingAsyncWriter{
+				AsyncWriter: NewIOWriter(&out, 4096, 1 /* maxRanges */, 2 /* maxParallel */),
+			}
+			w, err := NewBufWriter(aw, 8192)
+			if err != nil {
+				t.Fatalf("NewBufWriter: %v", err)
+			}
+			if tc.writeBytes > 0 {
+				if _, err := w.Write(bytes.Repeat([]byte{0x11}, tc.writeBytes)); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+			}
+			w.Abort(tc.abortErr)
+			// Subsequent Abort calls must preserve the first error.
+			w.Abort(secondErr)
+			if _, err := w.Write([]byte("more")); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Write after Abort = %v, want %v", err, tc.wantErr)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close after Abort = %v, want nil", err)
+			}
+			if aw.finalizeCalled {
+				t.Error("Finalize() was called on aborted BufWriter")
+			}
+			if !aw.closeCalled {
+				t.Error("Close() was not called on aborted BufWriter")
+			}
+		})
 	}
 }

@@ -116,6 +116,7 @@ go_test(
         "//pkg/sentry/ktime",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/state",
+        "//pkg/sentry/state/stateio",
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/sentry/watchdog",

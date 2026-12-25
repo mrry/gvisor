@@ -86,6 +86,13 @@ type SaveOpts struct {
 	// for this checkpoint operation. When nil, the sandbox's configured state
 	// engine is used.
 	GraphEngine *bool `json:"graph_engine,omitempty"`
+
+	// Timeout, if positive, bounds the duration of the core save operation
+	// (state.SaveOpts.Save), excluding pre-save hooks, ExecOpts, and
+	// PostResume. Cancellation is cooperative and does not interrupt an
+	// already-blocked underlying I/O call. A zero value disables the timeout;
+	// negative values are rejected.
+	Timeout time.Duration `json:"timeout,omitempty"`
 }
 
 // SaveRestoreExecOpts contains options for executing a binary

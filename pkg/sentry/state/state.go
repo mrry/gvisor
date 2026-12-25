@@ -94,6 +94,96 @@ type SaveOpts struct {
 	// GraphEngine, when non-nil, overrides the process-wide state engine for
 	// this save operation.
 	GraphEngine *bool
+
+	// Timeout, if positive, bounds the duration of Save. A zero value disables
+	// the timeout; negative values are rejected. Cancellation is cooperative
+	// and does not interrupt an already-blocked underlying I/O call.
+	Timeout time.Duration
+}
+
+// ctxWriteMaxChunkSize caps each underlying Write in ctxWriteCloser so that
+// large uncompressed writes check context cancellation periodically without
+// fragmenting normal buffered flushes.
+const ctxWriteMaxChunkSize = 16 << 20
+
+type abortableWriter interface {
+	Abort(error)
+}
+
+func abortWriter(w io.Writer, err error) {
+	if aw, ok := w.(abortableWriter); ok {
+		aw.Abort(err)
+	}
+}
+
+type abortableWriteCloser struct {
+	io.WriteCloser
+	abortTarget io.Writer
+}
+
+func (w *abortableWriteCloser) Abort(err error) {
+	abortWriter(w.abortTarget, err)
+}
+
+type ctxWriteCloser struct {
+	ctx  context.Context
+	base io.Writer
+}
+
+func (w *ctxWriteCloser) Write(p []byte) (int, error) {
+	total := 0
+	for {
+		if err := w.ctx.Err(); err != nil {
+			abortWriter(w.base, err)
+			return total, err
+		}
+		chunk := p
+		if len(chunk) > ctxWriteMaxChunkSize {
+			chunk = chunk[:ctxWriteMaxChunkSize]
+		}
+		n, err := w.base.Write(chunk)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		p = p[n:]
+		if len(p) == 0 {
+			return total, nil
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+}
+
+// Abort forwards err to w.base if it supports aborting.
+func (w *ctxWriteCloser) Abort(err error) {
+	abortWriter(w.base, err)
+}
+
+func (w *ctxWriteCloser) Close() error {
+	ctxErr := w.ctx.Err()
+	if ctxErr != nil {
+		abortWriter(w.base, ctxErr)
+	}
+	var closeErr error
+	if c, ok := w.base.(io.Closer); ok {
+		closeErr = c.Close()
+	}
+	if ctxErr != nil {
+		return ctxErr
+	}
+	return closeErr
+}
+
+// Abort marks all unclosed writers owned by opts as failed so Close skips
+// flushing and finalization.
+func (opts *SaveOpts) Abort(err error) {
+	abortWriter(opts.Destination, err)
+	abortWriter(opts.PagesMetadata, err)
+	if opts.FSSaveOpts != nil {
+		opts.FSSaveOpts.Abort(err)
+	}
 }
 
 // Close releases resources owned by opts.
@@ -119,6 +209,22 @@ func (opts *SaveOpts) Close() error {
 
 // Save saves the system state.
 func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Watchdog) error {
+	if opts.Timeout < 0 {
+		err := fmt.Errorf("invalid save timeout: %v", opts.Timeout)
+		opts.Abort(err)
+		return err
+	}
+	saveCtx := ctx
+	if opts.Timeout > 0 {
+		var cancel func()
+		saveCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel()
+	}
+	if err := saveCtx.Err(); err != nil {
+		opts.Abort(err)
+		return err
+	}
+
 	t, err := CPUTime()
 	if err != nil {
 		log.Warningf("Error getting cpu time: %v", err)
@@ -170,20 +276,43 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	}
 	addSaveMetadata(opts.Metadata, k)
 
-	// Open the statefile.
-	wc, err := statefile.NewWriter(opts.Destination, opts.Key, opts.Metadata) // transfers ownership of opts.Destination to wc if err == nil
-	if err != nil {
-		err = fmt.Errorf("statefile.NewWriter failed: %w", err)
-	} else {
-		opts.Destination = nil
-		// Save the kernel.
-		vfsOpts := vfs.PrepareSaveOptions{
-			ValidateMetadata: opts.ValidateMetadata,
+	var calledSaveTo bool
+	hasCancel := saveCtx.Done() != nil
+	err = saveCtx.Err()
+	if err == nil {
+		origDest := opts.Destination
+		dest := origDest
+		if hasCancel {
+			dest = &ctxWriteCloser{ctx: saveCtx, base: dest}
 		}
-		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
-		opts.PagesMetadata = nil
-		opts.PagesFile = nil
-		opts.FSSaveOpts = nil
+		// Open the statefile.
+		var wc io.WriteCloser
+		wc, err = statefile.NewWriter(dest, opts.Key, opts.Metadata) // transfers ownership of dest to wc if err == nil
+		if err != nil {
+			err = fmt.Errorf("statefile.NewWriter failed: %w", err)
+		} else {
+			opts.Destination = nil
+			if _, ok := origDest.(abortableWriter); ok {
+				wc = &abortableWriteCloser{WriteCloser: wc, abortTarget: origDest}
+			}
+			pagesMetadata := opts.PagesMetadata
+			if pagesMetadata != nil && hasCancel {
+				pagesMetadata = &ctxWriteCloser{ctx: saveCtx, base: pagesMetadata}
+			}
+			// Save the kernel.
+			vfsOpts := vfs.PrepareSaveOptions{
+				ValidateMetadata: opts.ValidateMetadata,
+			}
+			calledSaveTo = true
+			err = k.SaveTo(saveCtx, wc, pagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, pagesMetadata, opts.PagesFile, opts.FSSaveOpts
+			opts.PagesMetadata = nil
+			opts.PagesFile = nil
+			opts.FSSaveOpts = nil
+		}
+	}
+	if !calledSaveTo {
+		opts.Abort(err)
+		k.ArmSeccompRestartSyscallBypasses()
 	}
 
 	t1, _ := CPUTime()

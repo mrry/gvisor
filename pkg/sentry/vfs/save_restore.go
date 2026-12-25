@@ -116,6 +116,9 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 	}()
 	vfs.detachDeletedLandlockObjects(ctx, fss)
 	for _, fs := range fss {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.PrepareSave(ctx, opts); err != nil {
 				return err

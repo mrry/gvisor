@@ -186,8 +186,17 @@ type SaveOpts struct {
 	ExitAfterSaving bool
 }
 
+// saveCancelScanBytes is the byte interval at which MemoryFile.SaveTo checks
+// context cancellation during pass-1 page scanning. It is a multiple of both
+// 4 KiB and 64 KiB page sizes.
+const saveCancelScanBytes = 2 << 20
+
 // SaveTo writes f's state to the given stream.
 func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) error {
+	hasCancel := ctx.Done() != nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := f.AwaitLoadAll(); err != nil {
 		return fmt.Errorf("previous async page loading failed: %w", err)
 	}
@@ -196,9 +205,15 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for f.haveWaste {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		f.mu.Unlock()
 		runtime.Gosched()
 		f.mu.Lock()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Ensure that there are no pending evictions.
@@ -210,14 +225,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	// provided.
 	var amfs *asyncMemoryFileSave
 	if opts.PagesFile != nil {
-		var sf stateio.SourceFile
-		if opts.PagesFile.aw.NeedRegisterSourceFD() {
-			fileSize := uint64(len(f.chunksLoad())) * chunkSize
-			var err error
-			sf, err = opts.PagesFile.aw.RegisterSourceFD(int32(f.file.Fd()), fileSize, f.getClientFileRangeSettings(fileSize))
-			if err != nil {
-				return fmt.Errorf("failed to register MemoryFile with pages file: %w", err)
-			}
+		sf, err := opts.PagesFile.registerSourceFD(f)
+		if err != nil {
+			return fmt.Errorf("failed to register MemoryFile with pages file: %w", err)
 		}
 		amfs = &asyncMemoryFileSave{
 			f:  f,
@@ -256,6 +266,10 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			amount := fr.Length()
 			queuedPageBytes += amount
 			amfs.pf.mu.Lock()
+			if amfs.pf.abortErr != nil {
+				amfs.pf.mu.Unlock()
+				return
+			}
 			amfs.pf.unsaved.PushBack(apsRange{
 				amfs:      amfs,
 				FileRange: fr,
@@ -322,7 +336,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		updatePendingWasCommitted bool
 		updatePendingNowCommitted bool
 	)
-	updateNow := func(maseg memAcctIterator, fr memmap.FileRange, wasCommitted, nowCommitted bool) memAcctIterator {
+	updateNow := func(maseg memAcctIterator, fr memmap.FileRange, wasCommitted, nowCommitted, enqueueAsync bool) memAcctIterator {
 		amount := fr.Length()
 		if amount == 0 {
 			return maseg
@@ -347,7 +361,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			}
 			maseg = f.memAcct.Unisolate(maseg)
 		}
-		if nowCommitted {
+		if nowCommitted && enqueueAsync {
 			asyncWritePages(fr)
 		}
 		return maseg
@@ -360,7 +374,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			return maseg
 		}
 		if updatePendingFR.Length() != 0 {
-			maseg = updateNow(maseg, updatePendingFR, updatePendingWasCommitted, updatePendingNowCommitted)
+			maseg = updateNow(maseg, updatePendingFR, updatePendingWasCommitted, updatePendingNowCommitted, true /* enqueueAsync */)
 			if maseg.End() == fr.Start {
 				maseg = maseg.NextSegment()
 			}
@@ -370,9 +384,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		updatePendingNowCommitted = nowCommitted
 		return maseg
 	}
-	updateFlush := func(maseg memAcctIterator) memAcctIterator {
+	updateFlush := func(maseg memAcctIterator, enqueueAsync bool) memAcctIterator {
 		if updatePendingFR.Length() != 0 {
-			maseg = updateNow(maseg, updatePendingFR, updatePendingWasCommitted, updatePendingNowCommitted)
+			maseg = updateNow(maseg, updatePendingFR, updatePendingWasCommitted, updatePendingNowCommitted, enqueueAsync)
 		}
 		updatePendingFR = memmap.FileRange{}
 		return maseg
@@ -403,34 +417,48 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 	f.commitSeq = 0
 	maseg := f.memAcct.FirstSegment()
 	unscannedStart := uint64(0)
-	scanRange := func(fr memmap.FileRange, wasCommitted bool) {
+	scanRange := func(fr memmap.FileRange, wasCommitted bool) error {
 		if fr.Length() == 0 {
-			return
+			return nil
 		}
+		var rangeErr error
 		f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 			bs := chunk.sliceAt(chunkFR)
 			pageSize := int(hostarch.PageSize)
-			for pgoff := 0; pgoff < len(bs); pgoff += pageSize {
-				pg := bs[pgoff : pgoff+pageSize]
-				off := chunkFR.Start + uint64(pgoff)
-				isZeroed := bytes.Equal(pg, zeroPage)
-				if isZeroed {
-					if !wasCommitted {
-						alreadyUncommittedBytes += uint64(hostarch.PageSize)
-						if decommitZeroPages {
-							decommitAddPage(off)
-						}
-					} else {
-						newUncommittedBytes += uint64(hostarch.PageSize)
-					}
-				} else {
-					if !wasCommitted {
-						newCommittedBytes += uint64(hostarch.PageSize)
-					} else {
-						alreadyCommittedBytes += uint64(hostarch.PageSize)
+			step := len(bs)
+			if hasCancel {
+				step = saveCancelScanBytes
+			}
+			for blockOff := 0; blockOff < len(bs); blockOff += step {
+				if hasCancel {
+					if err := ctx.Err(); err != nil {
+						rangeErr = err
+						return false
 					}
 				}
-				maseg = updateAddRange(maseg, memmap.FileRange{Start: off, End: off + uint64(hostarch.PageSize)}, wasCommitted, !isZeroed)
+				blockEnd := min(blockOff+step, len(bs))
+				for pgoff := blockOff; pgoff < blockEnd; pgoff += pageSize {
+					pg := bs[pgoff : pgoff+pageSize]
+					off := chunkFR.Start + uint64(pgoff)
+					isZeroed := bytes.Equal(pg, zeroPage)
+					if isZeroed {
+						if !wasCommitted {
+							alreadyUncommittedBytes += uint64(hostarch.PageSize)
+							if decommitZeroPages {
+								decommitAddPage(off)
+							}
+						} else {
+							newUncommittedBytes += uint64(hostarch.PageSize)
+						}
+					} else {
+						if !wasCommitted {
+							newCommittedBytes += uint64(hostarch.PageSize)
+						} else {
+							alreadyCommittedBytes += uint64(hostarch.PageSize)
+						}
+					}
+					maseg = updateAddRange(maseg, memmap.FileRange{Start: off, End: off + uint64(hostarch.PageSize)}, wasCommitted, !isZeroed)
+				}
 			}
 			// f.UpdateUsage() may be called concurrently with f.SaveTo();
 			// occasionally unlock f.mu to ensure that the former can promptly
@@ -441,16 +469,21 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			f.mu.Lock()
 			return true
 		})
+		return rangeErr
 	}
 	scanPossiblyCommittedRange := func(fr memmap.FileRange) error {
 		if dataSeeker == nil {
-			scanRange(fr, false /* wasCommitted */)
-			return nil
+			return scanRange(fr, false /* wasCommitted */)
 		}
 		for fr.Length() != 0 {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			data, err := dataSeeker.dataAtOrAfter(fr.Start)
 			if err != nil {
-				return err
+				return fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", err)
 			}
 			hole := memmap.FileRange{fr.Start, min(data.Start, fr.End)}
 			if hole.Length() != 0 {
@@ -459,7 +492,9 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 				maseg = updateAddRange(maseg, hole, false /* wasCommitted */, false /* nowCommitted */)
 			}
 			dataFR := memmap.FileRange{hole.End, min(data.End, fr.End)}
-			scanRange(dataFR, false /* wasCommitted */)
+			if err := scanRange(dataFR, false /* wasCommitted */); err != nil {
+				return err
+			}
 			fr.Start = dataFR.End
 		}
 		return nil
@@ -481,20 +516,31 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		ma.commitSeq = 0
 		wasCommitted := ma.knownCommitted
 		switch {
-		case scanErr != nil:
-			// Keep resetting commitSeq above; the save fails below.
 		case wasCommitted && !opts.ExcludeCommittedZeroPages:
-			alreadyCommittedBytes += fr.Length()
-			maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)
+			if hasCancel {
+				scanErr = ctx.Err()
+			}
+			if scanErr == nil {
+				alreadyCommittedBytes += fr.Length()
+				maseg = updateAddRange(maseg, fr, true /* wasCommitted */, true /* nowCommitted */)
+			}
 		case wasCommitted:
-			scanRange(fr, true /* wasCommitted */)
+			scanErr = scanRange(fr, true /* wasCommitted */)
 		default:
 			scanErr = scanPossiblyCommittedRange(fr)
 		}
 		// We need to flush batched updates to f.memAcct whenever potentially
 		// reaching the end of a segment, in order to maintain the invariant
 		// that updatePendingFR corresponds to a single segment.
-		maseg = updateFlush(maseg)
+		maseg = updateFlush(maseg, scanErr == nil /* enqueueAsync */)
+		if scanErr != nil {
+			// Reset commitSeq on remaining segments to match f.commitSeq = 0
+			// before returning the error.
+			for maseg = maseg.NextSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
+				maseg.ValuePtr().commitSeq = 0
+			}
+			break
+		}
 		// maseg might already include offsets beyond unscannedStart if it was
 		// merged with a successor segment.
 		if maseg.End() == unscannedStart {
@@ -506,7 +552,7 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		decommitPendingFR = memmap.FileRange{}
 	}
 	if scanErr != nil {
-		return fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", scanErr)
+		return scanErr
 	}
 
 	durScan := time.Duration(gohacks.Nanotime() - timeScanStart)
@@ -526,11 +572,22 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		opts.ExitAfterSaving)
 
 	// Save metadata.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	timeMetadataStart := gohacks.Nanotime()
-	if amfs != nil && queuedPageBytes != f.knownCommittedBytes {
-		// MemoryFiles share a pages file, so a mismatch shifts the
-		// PagesFileOffset used to restore every subsequent MemoryFile.
-		return fmt.Errorf("async page save queued %d bytes, but metadata describes %d bytes", queuedPageBytes, f.knownCommittedBytes)
+	if amfs != nil {
+		amfs.pf.mu.Lock()
+		abortErr := amfs.pf.abortErr
+		amfs.pf.mu.Unlock()
+		if abortErr != nil {
+			return abortErr
+		}
+		if queuedPageBytes != f.knownCommittedBytes {
+			// MemoryFiles share a pages file, so a mismatch shifts the
+			// PagesFileOffset used to restore every subsequent MemoryFile.
+			return fmt.Errorf("async page save queued %d bytes, but metadata describes %d bytes", queuedPageBytes, f.knownCommittedBytes)
+		}
 	}
 	pb := f.exportMetadataProto()
 	data, err := proto.Marshal(pb)
@@ -556,6 +613,11 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			if !maseg.ValuePtr().knownCommitted {
 				continue
 			}
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			maFR := maseg.Range()
 			// Write a header to distinguish from objects.
 			if err := state.WriteHeader(&ww, maFR.Length(), false); err != nil {
@@ -563,9 +625,18 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 			}
 			// Write out data.
 			var ioErr error
+			firstSlice := true
 			f.forEachMappingSlice(maFR, func(s []byte) {
 				if ioErr != nil {
 					return
+				}
+				if firstSlice {
+					firstSlice = false
+				} else if hasCancel {
+					if err := ctx.Err(); err != nil {
+						ioErr = err
+						return
+					}
 				}
 				_, ioErr = w.Write(s)
 			})
@@ -660,6 +731,19 @@ type AsyncPagesFileSave struct {
 	// unsaved tracks pages that have not been saved. unsaved is protected by mu.
 	unsaved ringdeque.Deque[apsRange]
 
+	// abortErr, if non-nil, is the error passed to Abort.
+	//
+	// +checklocks:mu
+	abortErr error
+
+	// awCloseMu serializes RegisterSourceFD against aw.Close so that
+	// AsyncWriter.Close is never called concurrently with or before
+	// RegisterSourceFD. Lock order: MemoryFile.mu -> awCloseMu; awCloseMu is
+	// never acquired while holding apfs.mu and vice versa.
+	awCloseMu apfsAWCloseMutex
+	// +checklocks:awCloseMu
+	awClosed bool
+
 	// stStatus communicates state from MemoryFile.SaveTo() and its callers to
 	// the goroutine.
 	stStatus syncevent.Waiter
@@ -689,11 +773,14 @@ type AsyncPagesFileSave struct {
 	timeFullStart int64
 	durFull       time.Duration
 
-	// Following fields are exclusive to the async page saver goroutine.
+	// Following fields are exclusive to the async page saver goroutine, except
+	// as noted for aw and err.
 
 	doneCallback func(error) // immutable
 
-	// aw is the pages file. aw is immutable.
+	// aw is the pages file. aw is immutable. NeedRegisterSourceFD and
+	// RegisterSourceFD may be called from MemoryFile.SaveTo under awCloseMu
+	// while !awClosed; Close is called by main() under awCloseMu.
 	aw stateio.AsyncWriter
 
 	// maxWriteBytes is hostarch.PageRoundDown(ar.MaxWriteBytes()), cached to
@@ -720,7 +807,9 @@ type AsyncPagesFileSave struct {
 	// If err is not nil, it is the error that has terminated async page
 	// saving. Note that unlike AsyncPagesFileLoad.err(),
 	// AsyncPagesFileSave.err is never returned to application syscalls and
-	// hence is not constrained to being an errno.
+	// hence is not constrained to being an errno. err is written only by
+	// main() before setting awClosed under awCloseMu, and may be read by
+	// registerSourceFD under awCloseMu once awClosed is true.
 	err error
 }
 
@@ -728,6 +817,7 @@ type AsyncPagesFileSave struct {
 const (
 	apsSTPending syncevent.Set = 1 << iota
 	apsSTDone
+	apsSTAbort
 )
 
 // asyncMemoryFileSave holds state for async page saving from a single
@@ -800,6 +890,41 @@ func StartAsyncPagesFileSave(aw stateio.AsyncWriter, doneCallback func(error)) (
 // calls have no effect.
 func (apfs *AsyncPagesFileSave) MemoryFilesDone() {
 	apfs.stStatus.Notify(apsSTDone)
+}
+
+// Abort cancels asynchronous page saving without finalizing the pages file,
+// recording err as the completion error if no error has already occurred.
+// Abort may be called concurrently and multiple times; subsequent calls have
+// no effect.
+func (apfs *AsyncPagesFileSave) Abort(err error) {
+	if err == nil {
+		err = context.Canceled
+	}
+	apfs.mu.Lock()
+	if apfs.abortErr != nil {
+		apfs.mu.Unlock()
+		return
+	}
+	apfs.abortErr = err
+	apfs.unsaved.Clear()
+	apfs.mu.Unlock()
+	apfs.stStatus.Notify(apsSTAbort)
+}
+
+func (apfs *AsyncPagesFileSave) registerSourceFD(f *MemoryFile) (stateio.SourceFile, error) {
+	apfs.awCloseMu.Lock()
+	defer apfs.awCloseMu.Unlock()
+	if apfs.awClosed {
+		if apfs.err != nil {
+			return nil, apfs.err
+		}
+		return nil, context.Canceled
+	}
+	if !apfs.aw.NeedRegisterSourceFD() {
+		return nil, nil
+	}
+	fileSize := uint64(len(f.chunksLoad())) * chunkSize
+	return apfs.aw.RegisterSourceFD(int32(f.file.Fd()), fileSize, f.getClientFileRangeSettings(fileSize))
 }
 
 // PagesFileOffset returns the offset into the pages file of the next page to
@@ -939,22 +1064,35 @@ func (apfs *AsyncPagesFileSave) main() {
 		if apfs.err != nil {
 			log.Warningf("Async page saving failed: %v", apfs.err)
 		}
-		if err := apfs.aw.Close(); err != nil {
+		apfs.awCloseMu.Lock()
+		apfs.awClosed = true
+		closeErr := apfs.aw.Close()
+		apfs.awCloseMu.Unlock()
+		if closeErr != nil {
 			// Saving success is independent of err, so log it rather than
 			// propagating it.
-			log.Warningf("Async page saving: stateio.AsyncWriter.Close failed: %v", err)
+			log.Warningf("Async page saving: stateio.AsyncWriter.Close failed: %v", closeErr)
 		}
 		if apfs.doneCallback != nil {
 			apfs.doneCallback(apfs.err)
 		}
 	}()
 
+	abort := func() {
+		apfs.mu.Lock()
+		apfs.err = apfs.abortErr
+		apfs.mu.Unlock()
+	}
+
 	maxParallel := apfs.aw.MaxParallel()
 	// Storage reused between main loop iterations:
 	var completions []stateio.Completion
 
 	// Don't start timing until we have pages to save.
-	apfs.stStatus.Wait()
+	if ev := apfs.stStatus.Wait(); ev&apsSTAbort != 0 {
+		abort()
+		return
+	}
 	timeStart := gohacks.Nanotime()
 	if log.IsLogging(log.Debug) {
 		log.Debugf("Async page saving started")
@@ -1011,6 +1149,11 @@ func (apfs *AsyncPagesFileSave) main() {
 			panic("main loop invariant failed")
 		}
 		apfs.mu.Lock()
+		if apfs.abortErr != nil {
+			apfs.err = apfs.abortErr
+			apfs.mu.Unlock()
+			return
+		}
 		apfs.aw.Reserve(apfs.saveOff)
 		for !apfs.unsaved.Empty() {
 			mfr := apfs.unsaved.PeekFrontPtr()
@@ -1039,13 +1182,20 @@ func (apfs *AsyncPagesFileSave) main() {
 		// async page loading since writers are likely to be more sensitive to
 		// write size than readers are to read size, and saving is less
 		// latency-sensitive that loading.
-		if apfs.curOp != nil && apfs.stStatus.Pending()&apsSTDone != 0 {
+		if pending := apfs.stStatus.Pending(); pending&apsSTAbort != 0 {
+			abort()
+			return
+		} else if apfs.curOp != nil && pending&apsSTDone != 0 {
 			apfs.enqueueCurOp()
 		}
 
 		if apfs.qavail == maxParallel {
 			// We are out of work to do.
 			ev := apfs.stStatus.Wait()
+			if ev&apsSTAbort != 0 {
+				abort()
+				return
+			}
 			if ev&apsSTPending != 0 {
 				// We may have raced with MemoryFile.SaveTo() inserting into
 				// apfs.unsaved.

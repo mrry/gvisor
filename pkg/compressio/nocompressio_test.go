@@ -16,6 +16,7 @@ package compressio
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -88,4 +89,61 @@ func benchmarkNoCompress8ByteWrite(b *testing.B, key []byte, blockSize uint32) {
 		w.Write(buf[:])
 	}
 	w.Close()
+}
+
+type failOnWriteCloseTracker struct {
+	writeErr error
+	closeErr error
+	closed   bool
+}
+
+func (w *failOnWriteCloseTracker) Write([]byte) (int, error) {
+	return 0, w.writeErr
+}
+
+func (w *failOnWriteCloseTracker) Close() error {
+	w.closed = true
+	return w.closeErr
+}
+
+func TestSimpleWriterCloseClosesBaseOnFlushError(t *testing.T) {
+	writeErr := errors.New("write failed")
+	closeErr := errors.New("close failed")
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{name: "unkeyed", key: nil},
+		{name: "keyed", key: hashKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &failOnWriteCloseTracker{
+				writeErr: writeErr,
+				closeErr: closeErr,
+			}
+			w := NewSimpleWriter(base, tc.key, 4096)
+			if _, err := w.Write([]byte("buffered")); err != nil {
+				t.Fatalf("Write() = %v, want nil (buffered)", err)
+			}
+			if err := w.Close(); !errors.Is(err, writeErr) {
+				t.Fatalf("Close() = %v, want %v", err, writeErr)
+			}
+			if !base.closed {
+				t.Error("base.Close() was not called after flush error")
+			}
+		})
+		t.Run(tc.name+"_empty_returns_close_error", func(t *testing.T) {
+			base := &failOnWriteCloseTracker{
+				writeErr: writeErr,
+				closeErr: closeErr,
+			}
+			w := NewSimpleWriter(base, tc.key, 4096)
+			if err := w.Close(); !errors.Is(err, closeErr) {
+				t.Fatalf("Close() with no buffered bytes = %v, want %v", err, closeErr)
+			}
+			if !base.closed {
+				t.Error("base.Close() was not called")
+			}
+		})
+	}
 }

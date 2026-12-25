@@ -17,12 +17,15 @@ package pgalloc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -699,4 +702,735 @@ func TestSharedBytesDiscountsAsyncLoadTempRef(t *testing.T) {
 	if shared, pss := dst.SharedBytes(fr); shared != 0 || pss != 0 {
 		t.Errorf("SharedBytes after dropping extra references: got (%d, %d), want (0, 0)", shared, pss)
 	}
+}
+
+// countdownContext is a context.Context that returns err on the failAt-th call
+// to Err() (1-indexed), allowing deterministic mid-loop abort testing without
+// timers.
+type countdownContext struct {
+	context.Context
+	done   chan struct{}
+	failAt int
+	calls  int
+	err    error
+}
+
+func newCountdownContext(failAt int, err error) *countdownContext {
+	return &countdownContext{
+		Context: context.Background(),
+		done:    make(chan struct{}),
+		failAt:  failAt,
+		err:     err,
+	}
+}
+
+func (c *countdownContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *countdownContext) Err() error {
+	c.calls++
+	if c.calls >= c.failAt {
+		return c.err
+	}
+	return nil
+}
+
+func assertMemAcctInvariants(t *testing.T, f *MemoryFile) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.isSaving {
+		t.Error("f.isSaving = true after SaveTo returned, want false")
+	}
+	var committed uint64
+	for seg := f.memAcct.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		ma := seg.ValuePtr()
+		if ma.commitSeq != 0 {
+			t.Errorf("segment %v has commitSeq = %d, want 0", seg.Range(), ma.commitSeq)
+		}
+		if ma.knownCommitted {
+			committed += seg.Range().Length()
+		}
+	}
+	if committed != f.knownCommittedBytes {
+		t.Errorf("sum of knownCommitted segments = %d, want f.knownCommittedBytes = %d", committed, f.knownCommittedBytes)
+	}
+}
+
+func waitForWasteRelease(t *testing.T, f *MemoryFile) {
+	t.Helper()
+	f.mu.Lock()
+	for f.haveWaste {
+		f.mu.Unlock()
+		runtime.Gosched()
+		f.mu.Lock()
+	}
+	f.mu.Unlock()
+}
+
+func TestSaveToCanceledBeforeStart(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		makeCtx func() (context.Context, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "canceled",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "deadline_exceeded",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+			fr := allocateSaveTestPages(t, f)
+			pwritePage(t, f, fr, 2, 0x42)
+
+			ctx, cancel := tc.makeCtx()
+			defer cancel()
+			var aborted bytes.Buffer
+			if err := f.SaveTo(ctx, &aborted, &SaveOpts{}); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("SaveTo() = %v, want %v", err, tc.wantErr)
+			}
+			if aborted.Len() != 0 {
+				t.Errorf("aborted SaveTo wrote %d bytes, want 0", aborted.Len())
+			}
+
+			var checkpoint bytes.Buffer
+			if err := f.SaveTo(context.Background(), &checkpoint, &SaveOpts{}); err != nil {
+				t.Fatalf("subsequent SaveTo() = %v, want nil", err)
+			}
+			restored := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+			if err := restored.LoadFrom(context.Background(), &checkpoint, &LoadOpts{}); err != nil {
+				t.Fatalf("LoadFrom() = %v, want nil", err)
+			}
+			t.Cleanup(func() { restored.DecRef(fr) })
+			want := make([]byte, fr.Length())
+			want[2*hostarch.PageSize+17] = 0x42
+			restored.forEachMappingSlice(fr, func(bs []byte) {
+				if !bytes.Equal(bs, want) {
+					t.Error("restored contents differ after prior canceled SaveTo")
+				}
+			})
+		})
+	}
+}
+
+func TestSaveToCanceledDuringPass1(t *testing.T) {
+	const numBlocks = 3
+	allocSize := uint64(numBlocks) * uint64(saveCancelScanBytes)
+	pagesPerBlock := int(uint64(saveCancelScanBytes) / uint64(hostarch.PageSize))
+
+	for _, tc := range []struct {
+		name       string
+		diskBacked bool
+		exclude    bool
+		// fillBlocks specifies how many leading saveCancelScanBytes blocks to
+		// fill with non-zero bytes so updatePendingFR stays non-zero across
+		// the abort point (or dataSeeker spans multiple scan blocks).
+		fillBlocks int
+		preSave    bool
+		// failAt is the 1-indexed ctx.Err() call that trips mid-pass-1.
+		failAt int
+	}{
+		{
+			name:       "memfd_all_nonzero_prefix_split",
+			fillBlocks: 1,
+			failAt:     4, // 1=entry, 2=after haveWaste, 3=block 0, 4=block 1
+		},
+		{
+			name:   "memfd_mixed_zero_and_nonzero_prefix",
+			failAt: 4, // 1=entry, 2=after haveWaste, 3=block 0, 4=block 1
+		},
+		{
+			name:    "memfd_exclude_committed_zero_pages",
+			exclude: true,
+			preSave: true,
+			failAt:  4, // 1=entry, 2=after haveWaste, 3=block 0, 4=block 1
+		},
+		{
+			name:       "disk_backed_seek_data",
+			diskBacked: true,
+			fillBlocks: 2, // 4 MiB contiguous data so scanRange aborts at block 1
+			failAt:     5, // 1=entry, 2=after haveWaste, 3=before dataAtOrAfter, 4=block 0, 5=block 1
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Use memfd (tmpfs) even when diskBacked=true so SEEK_DATA is
+			// guaranteed supported regardless of the host /tmp filesystem.
+			f := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{
+				DiskBackedFile:  tc.diskBacked,
+				DisableSeekData: !tc.diskBacked,
+			})
+			if tc.diskBacked && f.newHostFileDataSeeker() == nil {
+				t.Fatal("newHostFileDataSeeker() = nil for disk-backed MemoryFile")
+			}
+			fr, err := f.Allocate(allocSize, AllocOpts{Mode: AllocateUncommitted})
+			if err != nil {
+				t.Fatalf("Allocate(%d): %v", allocSize, err)
+			}
+			t.Cleanup(func() { f.DecRef(fr) })
+
+			// Populate pages across all three scan blocks.
+			want := make([]byte, allocSize)
+			if tc.fillBlocks > 0 {
+				nonZeroPage := bytes.Repeat([]byte{0x11}, int(hostarch.PageSize))
+				for p := 0; p < tc.fillBlocks*pagesPerBlock; p++ {
+					off := int64(fr.Start) + int64(p*int(hostarch.PageSize))
+					if _, err := unix.Pwrite(f.FD(), nonZeroPage, off); err != nil {
+						t.Fatalf("Pwrite page %d: %v", p, err)
+					}
+					copy(want[p*int(hostarch.PageSize):(p+1)*int(hostarch.PageSize)], nonZeroPage)
+				}
+			} else {
+				pwritePage(t, f, fr, 1, 0x22)
+				want[1*int(hostarch.PageSize)+17] = 0x22
+			}
+			// Also write a page in block 2 so a subsequent SaveTo verifies
+			// unscanned tail pages are preserved intact.
+			tailPage := 2*pagesPerBlock + 5
+			pwritePage(t, f, fr, tailPage, 0x77)
+			want[tailPage*int(hostarch.PageSize)+17] = 0x77
+
+			if tc.preSave {
+				// Mark the whole range knownCommitted first by filling all
+				// pages non-zero, saving, then zeroing block 0.
+				nonZero := bytes.Repeat([]byte{0x33}, int(hostarch.PageSize))
+				for p := 0; p < numBlocks*pagesPerBlock; p++ {
+					off := int64(fr.Start) + int64(p*int(hostarch.PageSize))
+					if _, err := unix.Pwrite(f.FD(), nonZero, off); err != nil {
+						t.Fatalf("preSave Pwrite page %d: %v", p, err)
+					}
+					copy(want[p*int(hostarch.PageSize):(p+1)*int(hostarch.PageSize)], nonZero)
+				}
+				if err := f.SaveTo(context.Background(), io.Discard, &SaveOpts{}); err != nil {
+					t.Fatalf("preSave SaveTo: %v", err)
+				}
+				zero := make([]byte, hostarch.PageSize)
+				for p := 0; p < pagesPerBlock; p++ {
+					off := int64(fr.Start) + int64(p*int(hostarch.PageSize))
+					if _, err := unix.Pwrite(f.FD(), zero, off); err != nil {
+						t.Fatalf("zero Pwrite page %d: %v", p, err)
+					}
+					clear(want[p*int(hostarch.PageSize) : (p+1)*int(hostarch.PageSize)])
+				}
+			}
+
+			// Pre-populate non-zero commitSeq on all segments to verify the
+			// abort path resets commitSeq on unscanned tail segments.
+			f.mu.Lock()
+			f.commitSeq = 7
+			for seg := f.memAcct.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+				seg.ValuePtr().commitSeq = 7
+			}
+			f.mu.Unlock()
+
+			ctx := newCountdownContext(tc.failAt, context.DeadlineExceeded)
+			var aborted bytes.Buffer
+			if err := f.SaveTo(ctx, &aborted, &SaveOpts{ExcludeCommittedZeroPages: tc.exclude}); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("SaveTo() = %v, want %v (ctx.calls=%d)", err, context.DeadlineExceeded, ctx.calls)
+			}
+			if ctx.calls != tc.failAt {
+				t.Errorf("ctx.calls = %d, want %d", ctx.calls, tc.failAt)
+			}
+			if aborted.Len() != 0 {
+				t.Errorf("pass-1 aborted SaveTo wrote %d bytes, want 0", aborted.Len())
+			}
+			if tc.diskBacked && f.knownCommittedBytes != saveCancelScanBytes {
+				t.Errorf("knownCommittedBytes after block-1 scanRange abort = %d, want %d", f.knownCommittedBytes, saveCancelScanBytes)
+			}
+			assertMemAcctInvariants(t, f)
+
+			// Subsequent full SaveTo + LoadFrom must succeed with identical
+			// contents.
+			var checkpoint bytes.Buffer
+			if err := f.SaveTo(context.Background(), &checkpoint, &SaveOpts{ExcludeCommittedZeroPages: tc.exclude}); err != nil {
+				t.Fatalf("subsequent SaveTo() = %v, want nil", err)
+			}
+			assertMemAcctInvariants(t, f)
+			restored := newSaveTestMemoryFile(t, "", tc.diskBacked)
+			if err := restored.LoadFrom(context.Background(), &checkpoint, &LoadOpts{}); err != nil {
+				t.Fatalf("LoadFrom() = %v, want nil", err)
+			}
+			t.Cleanup(func() { restored.DecRef(fr) })
+			got := make([]byte, 0, allocSize)
+			restored.forEachMappingSlice(fr, func(bs []byte) {
+				got = append(got, bs...)
+			})
+			if !bytes.Equal(got, want) {
+				t.Error("restored contents differ after mid-pass-1 SaveTo abort")
+			}
+		})
+	}
+}
+
+func TestSaveToCanceledPass1EdgeCases(t *testing.T) {
+	t.Run("have_waste_loop", func(t *testing.T) {
+		f := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+		// Synchronize with releaserMain (as in TestUnaccountedUsage) so it has
+		// parked on its condvar before setting f.haveWaste = true.
+		fr, err := f.Allocate(uint64(hostarch.PageSize), AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate: %v", err)
+		}
+		f.DecRef(fr)
+		waitForWasteRelease(t, f)
+		f.mu.Lock()
+		f.haveWaste = true
+		f.mu.Unlock()
+		t.Cleanup(func() {
+			f.mu.Lock()
+			f.haveWaste = false
+			f.mu.Unlock()
+		})
+
+		// 1=entry, 2=first haveWaste iteration passes (runs Unlock/Gosched/Lock),
+		// 3=second haveWaste iteration aborts.
+		ctx := newCountdownContext(3, context.DeadlineExceeded)
+		if err := f.SaveTo(ctx, io.Discard, &SaveOpts{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("SaveTo() = %v, want %v (calls=%d)", err, context.DeadlineExceeded, ctx.calls)
+		}
+		if ctx.calls != 3 {
+			t.Errorf("ctx.calls = %d, want 3 (haveWaste loop must iterate)", ctx.calls)
+		}
+		assertMemAcctInvariants(t, f)
+	})
+
+	t.Run("already_committed_without_exclude_zero_pages", func(t *testing.T) {
+		f := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+		pageSize := uint64(hostarch.PageSize)
+		fr1, err := f.Allocate(4*pageSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate fr1: %v", err)
+		}
+		t.Cleanup(func() { f.DecRef(fr1) })
+		frGap, err := f.Allocate(pageSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate frGap: %v", err)
+		}
+		fr2, err := f.Allocate(4*pageSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate fr2: %v", err)
+		}
+		t.Cleanup(func() { f.DecRef(fr2) })
+		f.DecRef(frGap)
+		waitForWasteRelease(t, f)
+
+		nonZero := bytes.Repeat([]byte{0x44}, int(pageSize))
+		for _, fr := range []memmap.FileRange{fr1, fr2} {
+			for off := fr.Start; off < fr.End; off += pageSize {
+				if _, err := unix.Pwrite(f.FD(), nonZero, int64(off)); err != nil {
+					t.Fatalf("Pwrite(%d): %v", off, err)
+				}
+			}
+		}
+		// Mark both segments knownCommitted.
+		if err := f.SaveTo(context.Background(), io.Discard, &SaveOpts{}); err != nil {
+			t.Fatalf("preSave SaveTo: %v", err)
+		}
+		f.mu.Lock()
+		f.commitSeq = 5
+		for seg := f.memAcct.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+			seg.ValuePtr().commitSeq = 5
+		}
+		f.mu.Unlock()
+
+		// 1=entry, 2=after haveWaste, 3=fr1 (wasCommitted && !Exclude), 4=fr2 fails.
+		ctx := newCountdownContext(4, context.DeadlineExceeded)
+		if err := f.SaveTo(ctx, io.Discard, &SaveOpts{ExcludeCommittedZeroPages: false}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("SaveTo() = %v, want %v (calls=%d)", err, context.DeadlineExceeded, ctx.calls)
+		}
+		assertMemAcctInvariants(t, f)
+
+		var checkpoint bytes.Buffer
+		if err := f.SaveTo(context.Background(), &checkpoint, &SaveOpts{}); err != nil {
+			t.Fatalf("subsequent SaveTo: %v", err)
+		}
+		restored := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+		if err := restored.LoadFrom(context.Background(), &checkpoint, &LoadOpts{}); err != nil {
+			t.Fatalf("LoadFrom: %v", err)
+		}
+		t.Cleanup(func() {
+			restored.DecRef(fr1)
+			restored.DecRef(fr2)
+		})
+		for _, fr := range []memmap.FileRange{fr1, fr2} {
+			restored.forEachMappingSlice(fr, func(bs []byte) {
+				if !bytes.Equal(bs, bytes.Repeat([]byte{0x44}, len(bs))) {
+					t.Errorf("restored contents for %v differ", fr)
+				}
+			})
+		}
+	})
+
+	t.Run("non_hugepage_aligned_decommit_flush_on_abort", func(t *testing.T) {
+		// Disable SEEK_DATA so scanRange actually scans fr1's zero pages and
+		// buffers the trailing 3 pages in decommitPendingFR before fr2 aborts.
+		f := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{
+			DisableSeekData: true,
+		})
+		pageSize := uint64(hostarch.PageSize)
+		// Segment 1 has 3 uncommitted zero pages past saveCancelScanBytes so
+		// decommitPendingFR is non-empty when segment 2 aborts.
+		fr1, err := f.Allocate(saveCancelScanBytes+3*pageSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate fr1: %v", err)
+		}
+		t.Cleanup(func() { f.DecRef(fr1) })
+		frGap, err := f.Allocate(pageSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate frGap: %v", err)
+		}
+		fr2, err := f.Allocate(2*pageSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate fr2: %v", err)
+		}
+		t.Cleanup(func() { f.DecRef(fr2) })
+		f.DecRef(frGap)
+		waitForWasteRelease(t, f)
+		pwritePage(t, f, fr2, 0, 0x88)
+
+		// 1=entry, 2=after haveWaste, 3=fr1 block 0, 4=fr1 block 1 (3 zero
+		// pages), 5=fr2 block 0 fails.
+		ctx := newCountdownContext(5, context.DeadlineExceeded)
+		if err := f.SaveTo(ctx, io.Discard, &SaveOpts{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("SaveTo() = %v, want %v (calls=%d)", err, context.DeadlineExceeded, ctx.calls)
+		}
+		if ctx.calls != 5 {
+			t.Errorf("ctx.calls = %d, want 5", ctx.calls)
+		}
+		// Verify the 3 trailing zero pages in fr1 were decommitted on abort
+		// (SEEK_DATA at fr1.Start+saveCancelScanBytes skips past them to fr2).
+		tailStart := int64(fr1.Start + saveCancelScanBytes)
+		nextData, err := unix.Seek(f.FD(), tailStart, unix.SEEK_DATA)
+		if err != nil {
+			t.Fatalf("Seek(SEEK_DATA): %v", err)
+		}
+		if uint64(nextData) < fr2.Start {
+			t.Errorf("SEEK_DATA from %d = %d (< fr2.Start %d), want trailing zero pages decommitted", tailStart, nextData, fr2.Start)
+		}
+		assertMemAcctInvariants(t, f)
+	})
+}
+
+type trackingAsyncWriter struct {
+	stateio.AsyncWriter
+	finalizeCalled atomic.Bool
+	closeCalled    atomic.Bool
+	needRegister   bool
+	registerCalls  atomic.Int32
+	waitBlock      chan struct{}
+	waitEntered    chan struct{}
+	waitOnce       atomic.Bool
+}
+
+func (w *trackingAsyncWriter) NeedRegisterSourceFD() bool {
+	return w.needRegister
+}
+
+func (w *trackingAsyncWriter) RegisterSourceFD(fd int32, size uint64, settings []stateio.ClientFileRangeSetting) (stateio.SourceFile, error) {
+	w.registerCalls.Add(1)
+	return nil, nil
+}
+
+func (w *trackingAsyncWriter) Wait(cs []stateio.Completion, minCompletions int) ([]stateio.Completion, error) {
+	if w.waitBlock != nil && w.waitOnce.CompareAndSwap(false, true) {
+		close(w.waitEntered)
+		<-w.waitBlock
+	}
+	return w.AsyncWriter.Wait(cs, minCompletions)
+}
+
+func (w *trackingAsyncWriter) Finalize() error {
+	w.finalizeCalled.Store(true)
+	return w.AsyncWriter.Finalize()
+}
+
+func (w *trackingAsyncWriter) Close() error {
+	w.closeCalled.Store(true)
+	return w.AsyncWriter.Close()
+}
+
+func TestAsyncPagesFileSaveAbort(t *testing.T) {
+	t.Run("pass1_abort_skips_finalize_and_subsequent_save_succeeds", func(t *testing.T) {
+		const numBlocks = 3
+		allocSize := uint64(numBlocks) * uint64(saveCancelScanBytes)
+		pagesPerBlock := int(uint64(saveCancelScanBytes) / uint64(hostarch.PageSize))
+
+		f := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{
+			DisableSeekData: true,
+		})
+		fr, err := f.Allocate(allocSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate: %v", err)
+		}
+		t.Cleanup(func() { f.DecRef(fr) })
+
+		// Leave one zero page in the middle of block 0 so the leading non-zero
+		// run is already queued via asyncWritePages while the trailing non-zero
+		// run sits in updatePendingFR when block 1 aborts.
+		want := make([]byte, allocSize)
+		nonZero := bytes.Repeat([]byte{0x66}, int(hostarch.PageSize))
+		for p := 0; p < pagesPerBlock; p++ {
+			if p == 16 {
+				continue
+			}
+			off := int64(fr.Start) + int64(p*int(hostarch.PageSize))
+			if _, err := unix.Pwrite(f.FD(), nonZero, off); err != nil {
+				t.Fatalf("Pwrite page %d: %v", p, err)
+			}
+			copy(want[p*int(hostarch.PageSize):(p+1)*int(hostarch.PageSize)], nonZero)
+		}
+		tailPage := 2*pagesPerBlock + 1
+		pwritePage(t, f, fr, tailPage, 0x99)
+		want[tailPage*int(hostarch.PageSize)+17] = 0x99
+
+		var pages bytes.Buffer
+		aw := &trackingAsyncWriter{
+			AsyncWriter: stateio.NewIOWriter(&pages, uint64(hostarch.PageSize), 1 /* maxRanges */, 2 /* maxParallel */),
+		}
+		doneCh := make(chan error, 1)
+		apfs, err := StartAsyncPagesFileSave(aw, func(err error) { doneCh <- err })
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileSave: %v", err)
+		}
+
+		// 1=entry, 2=after haveWaste, 3=block 0, 4=block 1 aborts.
+		ctx := newCountdownContext(4, context.DeadlineExceeded)
+		var abortedMeta bytes.Buffer
+		saveErr := f.SaveTo(ctx, &abortedMeta, &SaveOpts{PagesFile: apfs})
+		if !errors.Is(saveErr, context.DeadlineExceeded) {
+			t.Fatalf("SaveTo() = %v, want %v", saveErr, context.DeadlineExceeded)
+		}
+		if ctx.calls != 4 {
+			t.Errorf("ctx.calls = %d, want 4", ctx.calls)
+		}
+		wantCommitted := uint64(pagesPerBlock-1) * uint64(hostarch.PageSize)
+		if f.knownCommittedBytes != wantCommitted {
+			t.Errorf("knownCommittedBytes after block-1 abort = %d, want %d", f.knownCommittedBytes, wantCommitted)
+		}
+		apfs.Abort(saveErr)
+		// Repeated Abort calls must preserve the first error.
+		apfs.Abort(errors.New("second"))
+		if asyncErr := <-doneCh; !errors.Is(asyncErr, context.DeadlineExceeded) {
+			t.Fatalf("AsyncPagesFileSave doneCallback = %v, want %v", asyncErr, context.DeadlineExceeded)
+		}
+		if aw.finalizeCalled.Load() {
+			t.Error("Finalize() was called on aborted AsyncPagesFileSave")
+		}
+		if !aw.closeCalled.Load() {
+			t.Error("Close() was not called on aborted AsyncPagesFileSave")
+		}
+		assertMemAcctInvariants(t, f)
+
+		// Subsequent full async save + restore must succeed with identical contents.
+		metadata, fullPages := saveTestPageFiles(t, f, false /* exclude */)
+		restored := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+		loadDone := make(chan error, 1)
+		apfl, err := StartAsyncPagesFileLoad(
+			stateio.NewIOReader(bytes.NewReader(fullPages), uint64(hostarch.PageSize), 1 /* maxRanges */, 2 /* maxParallel */),
+			func(err error) { loadDone <- err },
+			nil,
+			AsyncPagesFileLoadOpts{},
+		)
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileLoad: %v", err)
+		}
+		loadErr := restored.LoadFrom(context.Background(), bytes.NewReader(metadata), &LoadOpts{PagesFile: apfl})
+		apfl.MemoryFilesDone()
+		asyncErr := <-loadDone
+		if loadErr != nil {
+			t.Fatalf("LoadFrom: %v", loadErr)
+		}
+		if asyncErr != nil {
+			t.Fatalf("async load: %v", asyncErr)
+		}
+		t.Cleanup(func() { restored.DecRef(fr) })
+		got := make([]byte, 0, allocSize)
+		restored.forEachMappingSlice(fr, func(bs []byte) {
+			got = append(got, bs...)
+		})
+		if !bytes.Equal(got, want) {
+			t.Error("restored contents differ after aborted async SaveTo")
+		}
+	})
+
+	t.Run("abort_while_inflight_skips_finalize", func(t *testing.T) {
+		f := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+		fr := allocateSaveTestPages(t, f)
+		for p := 0; p < 8; p++ {
+			pwritePage(t, f, fr, p, byte(p+1))
+		}
+
+		var pages bytes.Buffer
+		aw := &trackingAsyncWriter{
+			AsyncWriter: stateio.NewIOWriter(&pages, uint64(hostarch.PageSize), 1 /* maxRanges */, 1 /* maxParallel */),
+			waitBlock:   make(chan struct{}),
+			waitEntered: make(chan struct{}),
+		}
+		doneCh := make(chan error, 1)
+		apfs, err := StartAsyncPagesFileSave(aw, func(err error) { doneCh <- err })
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileSave: %v", err)
+		}
+
+		var meta bytes.Buffer
+		if err := f.SaveTo(context.Background(), &meta, &SaveOpts{PagesFile: apfs}); err != nil {
+			t.Fatalf("SaveTo: %v", err)
+		}
+		apfs.MemoryFilesDone()
+		<-aw.waitEntered
+		apfs.Abort(context.DeadlineExceeded)
+		close(aw.waitBlock)
+
+		if asyncErr := <-doneCh; !errors.Is(asyncErr, context.DeadlineExceeded) {
+			t.Fatalf("AsyncPagesFileSave doneCallback = %v, want %v", asyncErr, context.DeadlineExceeded)
+		}
+		if aw.finalizeCalled.Load() {
+			t.Error("Finalize() was called after Abort while inflight")
+		}
+		if !aw.closeCalled.Load() {
+			t.Error("Close() was not called after Abort while inflight")
+		}
+	})
+
+	t.Run("abort_before_any_pages_and_register_after_close", func(t *testing.T) {
+		var pages bytes.Buffer
+		aw := &trackingAsyncWriter{
+			AsyncWriter:  stateio.NewIOWriter(&pages, uint64(hostarch.PageSize), 1 /* maxRanges */, 1 /* maxParallel */),
+			needRegister: true,
+		}
+		doneCh := make(chan error, 1)
+		apfs, err := StartAsyncPagesFileSave(aw, func(err error) { doneCh <- err })
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileSave: %v", err)
+		}
+		// Abort(nil) must default to context.Canceled before any pages arrive.
+		apfs.Abort(nil)
+		if asyncErr := <-doneCh; !errors.Is(asyncErr, context.Canceled) {
+			t.Fatalf("AsyncPagesFileSave doneCallback = %v, want %v", asyncErr, context.Canceled)
+		}
+		if aw.finalizeCalled.Load() {
+			t.Error("Finalize() was called after early Abort")
+		}
+		if !aw.closeCalled.Load() {
+			t.Error("Close() was not called after early Abort")
+		}
+
+		// SaveTo after aw.Close must fail in registerSourceFD without calling
+		// aw.RegisterSourceFD on the closed AsyncWriter.
+		f := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+		if err := f.SaveTo(context.Background(), io.Discard, &SaveOpts{PagesFile: apfs}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("SaveTo() on aborted apfs = %v, want %v", err, context.Canceled)
+		}
+		if got := aw.registerCalls.Load(); got != 0 {
+			t.Errorf("RegisterSourceFD called %d times after Close, want 0", got)
+		}
+	})
+}
+
+type cancelAfterLargeWrite struct {
+	cancel    context.CancelFunc
+	minBytes  int
+	canceled  bool
+	bytesSeen int
+}
+
+func (w *cancelAfterLargeWrite) Write(p []byte) (int, error) {
+	w.bytesSeen += len(p)
+	if !w.canceled && len(p) >= w.minBytes {
+		w.canceled = true
+		w.cancel()
+	}
+	return len(p), nil
+}
+
+func TestSaveToCanceledDuringPass2(t *testing.T) {
+	segSize := uint64(saveCancelScanBytes)
+	pagesPerSeg := int(segSize / uint64(hostarch.PageSize))
+
+	t.Run("cancel_between_segments", func(t *testing.T) {
+		f := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+		// Create two distinct committed segments separated by a released gap.
+		fr1, err := f.Allocate(segSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate fr1: %v", err)
+		}
+		t.Cleanup(func() { f.DecRef(fr1) })
+		frGap, err := f.Allocate(uint64(hostarch.PageSize), AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate frGap: %v", err)
+		}
+		fr2, err := f.Allocate(segSize, AllocOpts{Mode: AllocateUncommitted})
+		if err != nil {
+			t.Fatalf("Allocate fr2: %v", err)
+		}
+		t.Cleanup(func() { f.DecRef(fr2) })
+		f.DecRef(frGap)
+
+		nonZero := bytes.Repeat([]byte{0x5a}, int(hostarch.PageSize))
+		for _, fr := range []memmap.FileRange{fr1, fr2} {
+			for p := 0; p < pagesPerSeg; p++ {
+				off := int64(fr.Start) + int64(p*int(hostarch.PageSize))
+				if _, err := unix.Pwrite(f.FD(), nonZero, off); err != nil {
+					t.Fatalf("Pwrite page %d: %v", p, err)
+				}
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w := &cancelAfterLargeWrite{
+			cancel:   cancel,
+			minBytes: int(segSize),
+		}
+		if err := f.SaveTo(ctx, w, &SaveOpts{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("SaveTo() = %v, want %v", err, context.Canceled)
+		}
+		if !w.canceled {
+			t.Fatal("writer never saw a segment pass-2 write")
+		}
+		if uint64(w.bytesSeen) >= 2*segSize {
+			t.Errorf("SaveTo wrote %d bytes before aborting, want < %d", w.bytesSeen, 2*segSize)
+		}
+		assertMemAcctInvariants(t, f)
+
+		// Subsequent full SaveTo + LoadFrom with a cancelable (non-canceled)
+		// context must succeed with identical contents.
+		okCtx, okCancel := context.WithCancel(context.Background())
+		defer okCancel()
+		var checkpoint bytes.Buffer
+		if err := f.SaveTo(okCtx, &checkpoint, &SaveOpts{}); err != nil {
+			t.Fatalf("subsequent SaveTo() = %v, want nil", err)
+		}
+		restored := newSaveTestMemoryFile(t, "", false /* diskBacked */)
+		if err := restored.LoadFrom(context.Background(), &checkpoint, &LoadOpts{}); err != nil {
+			t.Fatalf("LoadFrom() = %v, want nil", err)
+		}
+		t.Cleanup(func() {
+			restored.DecRef(fr1)
+			restored.DecRef(fr2)
+		})
+		wantSeg := bytes.Repeat([]byte{0x5a}, int(segSize))
+		for _, fr := range []memmap.FileRange{fr1, fr2} {
+			got := make([]byte, 0, segSize)
+			restored.forEachMappingSlice(fr, func(bs []byte) {
+				got = append(got, bs...)
+			})
+			if !bytes.Equal(got, wantSeg) {
+				t.Errorf("restored contents for %v differ after mid-pass-2 SaveTo abort", fr)
+			}
+		}
+	})
 }

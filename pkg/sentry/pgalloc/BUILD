@@ -29,6 +29,13 @@ declare_mutex(
 )
 
 declare_mutex(
+    name = "apfs_aw_close_mutex",
+    out = "apfs_aw_close_mutex.go",
+    package = "pgalloc",
+    prefix = "apfsAWClose",
+)
+
+declare_mutex(
     name = "memory_file_mutex",
     out = "memory_file_mutex.go",
     package = "pgalloc",
@@ -174,6 +181,7 @@ go_library(
         "amfl_list.go",
         "amfls_mutex.go",
         "apfl_mutex.go",
+        "apfs_aw_close_mutex.go",
         "apfs_mutex.go",
         "apl_unloaded_set.go",
         "context.go",

@@ -466,6 +466,9 @@ func (fs *filesystem) tarWrite(ctx context.Context, dst io.Writer, cb tarWriterC
 
 // writeToTar recursively writes a dentry and its children to the tar archive.
 func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, dst io.Writer, baseDir string, inoToPath map[uint64]string, cb tarWriterCallbacks) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	path := baseDir
 	if d.name != "" {
 		path = path + "/" + d.name

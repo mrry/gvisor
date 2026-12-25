@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -15,4 +15,11 @@ go_library(
         "//pkg/log",
         "//pkg/waiter",
     ],
+)
+
+go_test(
+    name = "context_test",
+    size = "small",
+    srcs = ["context_test.go"],
+    embed = [":context"],
 )

@@ -62,6 +62,9 @@ var ErrInvalidFiles = errors.New("exactly one file must be provided")
 // state.SaveOpts.Close() must be called when the state.SaveOpts is no longer
 // needed.
 func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
+	if o.Timeout < 0 {
+		return nil, fmt.Errorf("invalid save timeout: %v", o.Timeout)
+	}
 	saveOpts := &state.SaveOpts{
 		Key:                            o.Key,
 		Metadata:                       o.Metadata,
@@ -71,6 +74,7 @@ func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
 		CudaCheckpointSequential:       o.CudaCheckpointSequential,
 		ValidateMetadata:               o.ValidateMetadata,
 		GraphEngine:                    o.GraphEngine,
+		Timeout:                        o.Timeout,
 	}
 	if err := setSaveOpts(o, saveOpts); err != nil {
 		saveOpts.Close()
@@ -212,7 +216,13 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 // Save saves the running system with the given options. If saveOpts.Resume is
 // true, the caller must call PostResume afterwards.
 func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
+	if saveOpts.Timeout < 0 {
+		err := fmt.Errorf("invalid save timeout: %v", saveOpts.Timeout)
+		saveOpts.Abort(err)
+		return err
+	}
 	if err := preSave(k, saveOpts, execOpts); err != nil {
+		saveOpts.Abort(err)
 		return err
 	}
 	return saveOpts.Save(k.SupervisorContext(), k, w)

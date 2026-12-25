@@ -35,6 +35,7 @@
 package kernel
 
 import (
+	goContext "context"
 	"errors"
 	"fmt"
 	"io"
@@ -812,18 +813,26 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
 // +checklocksexclude:k.extMu
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
-func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
+func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) (retErr error) {
 	// The bypass is part of the saved task state, so it is armed before the
 	// state is written and covers both resuming after the save and restoring.
-	k.armSeccompRestartSyscallBypasses()
+	k.ArmSeccompRestartSyscallBypasses()
 
-	stateFileCleanup := cleanup.Make(func() { stateFile.Close() })
+	stateFileCleanup := cleanup.Make(func() {
+		if retErr != nil {
+			abortWriter(stateFile, retErr)
+		}
+		stateFile.Close()
+	})
 	defer stateFileCleanup.Clean()
 
 	parallelMFSave := pagesMetadata != nil
 	var pagesCleanup cleanup.Cleanup
 	if parallelMFSave {
 		pagesCleanup.Add(func() {
+			if retErr != nil {
+				abortWriter(pagesMetadata, retErr)
+			}
 			pagesMetadata.Close()
 			pagesFile.Close()
 		})
@@ -833,10 +842,17 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 	var fsCleanup cleanup.Cleanup
 	if fsOpts != nil {
 		fsCleanup.Add(func() {
+			if retErr != nil {
+				fsOpts.Abort(retErr)
+			}
 			_ = fsOpts.Close()
 		})
 	}
 	defer fsCleanup.Clean()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	return k.quiescePausedAnd(ctx, func() error {
 		if graphEngine != nil {
@@ -853,10 +869,16 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 // Preconditions: The kernel must be paused and quiesced.
 func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
 	saveStart := time.Now()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Discard unsavable mappings, such as those for host file descriptors.
 	if err := k.invalidateUnsavableMappings(ctx); err != nil {
 		return fmt.Errorf("failed to invalidate unsavable mappings: %v", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Capture all private memory files.
@@ -866,6 +888,9 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	// invalidateUnsavableMappings(), since dropping memory mappings may
 	// affect filesystem state (e.g. page cache reference counts).
 	if err := k.vfs.PrepareSave(vfsCtx, vfsOpts); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// Mark all to-be-saved MemoryFiles as savable to inform kernel save below.
@@ -891,15 +916,17 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	)
 	if parallelMFSave {
 		// Parallelize MemoryFile save and kernel save. Both are independent.
+		mfCtx, cancelMF := context.WithCancel(ctx)
 		mfSaveWg.Add(1)
 		go func() {
 			defer mfSaveWg.Done()
-			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume) // transfers ownership
+			mfSaveErr = k.saveMemoryFiles(mfCtx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume) // transfers ownership
 		}()
 		pagesCleanup.Release()
-		// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
-		// error out without reaching the other Wait() below.
+		// Defer Wait() before cancelMF() so that an early error return cancels
+		// saveMemoryFiles before waiting for it to exit.
 		defer mfSaveWg.Wait()
+		defer cancelMF()
 	}
 
 	// Save the CPUID FeatureSet before the rest of the kernel so we can
@@ -915,6 +942,9 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 
 	// Save the timekeeper's state.
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if rootNS := k.rootNetworkNamespace; rootNS != nil && rootNS.Stack() != nil {
 		// Pause the network stack.
 		netstackPauseStart := time.Now()
@@ -938,6 +968,9 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	if fsOpts != nil {
 		fsSaveStart := time.Now()
 		for i := range fsOpts.Bundles {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := k.fsSaveLocked(ctx, &fsOpts.Bundles[i], fsOpts.RunscVersion, mfsToSave, matchCtxs[i]); err != nil {
 				return fmt.Errorf("failed to save split filesystem bundle %d: %w", i, err)
 			}
@@ -987,14 +1020,19 @@ func (k *Kernel) BeforeResume(ctx context.Context) {
 // pagesFile must be non-nil, saveMemoryFiles takes ownership of both
 // pagesMetadata and pagesFile (even if it returns a non-nil error), and
 // MemoryFile state will be saved to pagesMetadata and pagesFile.
-func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume bool) error {
+func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume bool) (retErr error) {
 	memoryStart := time.Now()
 
 	pmw := w
 	var pmwCleanup cleanup.Cleanup
 	if pagesMetadata != nil {
 		pmw = pagesMetadata
-		pmwCleanup.Add(func() { pagesMetadata.Close() })
+		pmwCleanup.Add(func() {
+			if retErr != nil {
+				abortWriter(pagesMetadata, retErr)
+			}
+			pagesMetadata.Close()
+		})
 	}
 	defer pmwCleanup.Clean()
 
@@ -1003,6 +1041,7 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 		ExitAfterSaving:           !resume,
 	}
 	var (
+		apfs                 *pgalloc.AsyncPagesFileSave
 		asyncPageSaveWg      sync.WaitGroup
 		asyncPageSaveErr     error
 		asyncPageSaveCleanup cleanup.Cleanup
@@ -1010,15 +1049,22 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	defer asyncPageSaveCleanup.Clean()
 	if pagesFile != nil {
 		asyncPageSaveWg.Add(1)
-		apfs, err := pgalloc.StartAsyncPagesFileSave(pagesFile, func(err error) {
+		var err error
+		apfs, err = pgalloc.StartAsyncPagesFileSave(pagesFile, func(err error) {
 			defer asyncPageSaveWg.Done()
 			asyncPageSaveErr = err
 		}) // transfers ownership
 		if err != nil {
 			return fmt.Errorf("failed to start async pages file saving: %w", err)
 		}
+		if ctx.Done() != nil {
+			stopAbort := goContext.AfterFunc(ctx, func() {
+				apfs.Abort(ctx.Err())
+			})
+			defer stopAbort()
+		}
 		asyncPageSaveCleanup.Add(func() {
-			apfs.MemoryFilesDone()
+			apfs.Abort(retErr)
 			asyncPageSaveWg.Wait()
 		})
 		mfOpts.PagesFile = apfs
@@ -1036,6 +1082,9 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	if pagesMetadata != nil {
 		// Close pagesMetadata while async MemoryFile saving is in progress to
 		// overlap their latencies.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err := pagesMetadata.Close()
 		pmwCleanup.Release()
 		if err != nil {
@@ -1044,7 +1093,14 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	}
 
 	// Wait for page saving to complete and report errors.
-	asyncPageSaveCleanup.Release()()
+	if apfs != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		asyncPageSaveCleanup.Release()
+		apfs.MemoryFilesDone()
+		asyncPageSaveWg.Wait()
+	}
 	if asyncPageSaveErr != nil {
 		return fmt.Errorf("failed to save MemoryFile pages: %w", asyncPageSaveErr)
 	}
@@ -1052,13 +1108,13 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
 	return nil
 }
 
-// armSeccompRestartSyscallBypasses arms Task.bypassSeccompRestartSyscall for
+// ArmSeccompRestartSyscallBypasses arms Task.bypassSeccompRestartSyscall for
 // every task that a checkpoint quiesced outside an internal stop.
 //
 // Preconditions: The kernel must be paused.
 //
 // +checklocksexclude:k.tasks.mu
-func (k *Kernel) armSeccompRestartSyscallBypasses() {
+func (k *Kernel) ArmSeccompRestartSyscallBypasses() {
 	k.tasks.mu.RLock()
 	defer k.tasks.mu.RUnlock()
 	if k.tasks.Root == nil {

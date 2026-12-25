@@ -15,6 +15,7 @@
 package stateio
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -110,11 +111,23 @@ func NewBufWriter(aw AsyncWriter, size int) (*BufWriter, error) {
 	return w, nil
 }
 
+// Abort records err as the terminal write error if no error has already been
+// recorded, causing subsequent Write calls to fail and Close to skip flushing
+// and finalization. If err is nil, context.Canceled is recorded.
+func (w *BufWriter) Abort(err error) {
+	if err == nil {
+		err = context.Canceled
+	}
+	if w.err == nil {
+		w.err = err
+	}
+}
+
 // Close implements io.Closer.Close.
 func (w *BufWriter) Close() error {
 	if w.err != nil {
-		// w.err was already returned by the last call to Write; we don't need
-		// to return it again.
+		// w.err was already returned by Write or recorded via Abort; skip
+		// flushing and finalization without returning w.err again.
 		return errors.Join(w.aw.Close(), unix.Munmap(w.buf))
 	}
 

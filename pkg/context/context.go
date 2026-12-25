@@ -279,3 +279,41 @@ func (ctx *withValues) Value(key any) any {
 	}
 	return ctx.Context.Value(key)
 }
+
+// WithDeadline returns a copy of parent with the deadline adjusted to be no
+// later than d.
+//
+// Note that Blocker methods delegate to parent and do not unblock on
+// cancellation or deadline expiry.
+func WithDeadline(parent Context, d time.Time) (Context, context.CancelFunc) {
+	stdCtx, cancel := context.WithDeadline(parent, d)
+	return &withStdContext{
+		Context: stdCtx,
+		Logger:  parent,
+		Blocker: parent,
+	}, cancel
+}
+
+// WithCancel returns a copy of parent with a new Done channel.
+//
+// Note that Blocker methods delegate to parent and do not unblock on
+// cancellation.
+func WithCancel(parent Context) (Context, context.CancelFunc) {
+	stdCtx, cancel := context.WithCancel(parent)
+	return &withStdContext{
+		Context: stdCtx,
+		Logger:  parent,
+		Blocker: parent,
+	}, cancel
+}
+
+// WithTimeout returns WithDeadline(parent, time.Now().Add(timeout)).
+func WithTimeout(parent Context, timeout time.Duration) (Context, context.CancelFunc) {
+	return WithDeadline(parent, time.Now().Add(timeout))
+}
+
+type withStdContext struct {
+	context.Context
+	log.Logger
+	Blocker
+}

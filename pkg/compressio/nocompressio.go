@@ -454,13 +454,25 @@ func (w *SimpleWriter) flush() error {
 }
 
 // Close implements io.Closer.Close.
-func (w *SimpleWriter) Close() error {
+func (w *SimpleWriter) Close() (err error) {
 	// Did we already close? After the call to Close, we always mark as
 	// closed, regardless of whether the flush is successful.
 	if w.closed {
 		return io.ErrUnexpectedEOF
 	}
 	w.closed = true
+	defer func() {
+		// Close the underlying writer even if flush failed, but preserve the
+		// earlier error.
+		if closer, ok := w.base.(io.Closer); ok {
+			if closeErr := closer.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		w.bufOut = nil
+		w.base = nil
+		w.buf = nil
+	}()
 
 	// Flush buffers.
 	if w.bufOut != nil {
@@ -472,15 +484,6 @@ func (w *SimpleWriter) Close() error {
 			return err
 		}
 	}
-
-	// Close the underlying writer (if necessary).
-	if closer, ok := w.base.(io.Closer); ok {
-		return closer.Close()
-	}
-
-	w.bufOut = nil
-	w.base = nil
-	w.buf = nil
 
 	return nil
 }
